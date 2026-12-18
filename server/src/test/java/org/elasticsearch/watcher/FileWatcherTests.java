@@ -22,6 +22,9 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -539,6 +542,60 @@ public class FileWatcherTests extends ESTestCase {
 
         fileWatcher.checkAndNotify();
         assertThat(changes.notifications(), contains(equalTo("onFileCreated: testfile.txt")));
+    }
+
+    /**
+     * Test highlight that if {@link FileWatcher#checkAndNotify()} on a directory race with
+     * deletion of that directory (via {@link IOUtils#rm(Path...)}) then it might report a deleted file more
+     * than once.
+     */
+    public void testFileIsNotReportedDeletedMultipleTimesWhenRacingRm() throws Exception {
+        Path tempDir = createTempDir();
+        Path testDir = tempDir.resolve("test-dir");
+        Files.createDirectories(testDir);
+        int numFiles = 100;
+        for (int i = 0; i < numFiles; i++) {
+            touch(testDir.resolve("file" + i + ".txt"));
+        }
+
+        RecordingChangeListener changes = new RecordingChangeListener(tempDir);
+        FileWatcher fileWatcher = new FileWatcher(testDir);
+        fileWatcher.addListener(changes);
+        fileWatcher.init();
+        changes.notifications().clear();
+
+        AtomicBoolean rmDone = new AtomicBoolean(false);
+        Thread deleter = new Thread(() -> {
+            try {
+                IOUtils.rm(testDir);
+            } catch (IOException ignored) {
+                // the watcher's own concurrent listing can legitimately cause this on WindowsFS; not what we're checking
+            } finally {
+                rmDone.set(true);
+            }
+        }, "rm-thread");
+
+        deleter.start();
+        // keep polling a bit after rm finishes too, to let the watcher catch up on the final state
+        int extraPollsAfterDone = 10;
+        while (rmDone.get() == false || extraPollsAfterDone-- > 0) {
+            try {
+                fileWatcher.checkAndNotify();
+            } catch (IOException ignored) {
+                // same as above: a concurrent listing racing the delete can throw here
+            }
+        }
+        deleter.join();
+
+        Map<String, Long> fileDeletedCounts = changes.notifications()
+            .stream()
+            .filter(n -> n.startsWith("onFileDeleted"))
+            .collect(Collectors.groupingBy(n -> n, Collectors.counting()));
+        Map<String, Long> duplicates = fileDeletedCounts.entrySet()
+            .stream()
+            .filter(e -> e.getValue() > 1)
+            .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+        assertTrue("produced duplicate onFileDeleted notifications: " + duplicates, duplicates.isEmpty());
     }
 
     static void touch(Path path) throws IOException {
